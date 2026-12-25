@@ -13,6 +13,7 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/Bendifallah-Rami/bawaba/internal/database"
+	"github.com/Bendifallah-Rami/bawaba/internal/proxy"
 )
 
 func main() {
@@ -29,6 +30,10 @@ func run() error {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		return errors.New("DATABASE_URL is not set")
+	}
+	modelURL := os.Getenv("MODEL_URL")
+	if modelURL == "" {
+		return errors.New("MODEL_URL is not set")
 	}
 
 	// ctx is cancelled when you press Ctrl+C.
@@ -50,6 +55,7 @@ func run() error {
 		}
 		w.Write([]byte("ok\n"))
 	})
+	mux.Handle("POST /v1/chat/completions", proxy.ChatHandler(modelURL))
 
 	server := &http.Server{
 		Addr:              ":8080",
