@@ -19,13 +19,14 @@ var ErrUnknownModel = errors.New("unknown model")
 type Model struct {
 	ID          int64
 	PriceID     int64
+	Provider    string
 	ContextSize int // in tokens
 }
 
 // The most recent price that has already started is the current one.
-// There is one provider for now, so the name is enough to find a model.
+// Model names must be different for each provider, because clients send only the name.
 const findModelQuery = `
-SELECT m.id, p.id, m.context_size
+SELECT m.id, p.id, m.provider, m.context_size
 FROM models m
 JOIN model_prices p ON p.model_id = m.id
 WHERE m.name = $1 AND p.valid_from <= now()
@@ -38,7 +39,7 @@ func FindModel(ctx context.Context, pool *pgxpool.Pool, name string) (Model, err
 	defer cancel()
 
 	var m Model
-	err := pool.QueryRow(ctx, findModelQuery, name).Scan(&m.ID, &m.PriceID, &m.ContextSize)
+	err := pool.QueryRow(ctx, findModelQuery, name).Scan(&m.ID, &m.PriceID, &m.Provider, &m.ContextSize)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Model{}, ErrUnknownModel
 	}

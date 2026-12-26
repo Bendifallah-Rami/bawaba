@@ -15,6 +15,7 @@ import (
 	"github.com/Bendifallah-Rami/bawaba/internal/auth"
 	"github.com/Bendifallah-Rami/bawaba/internal/budget"
 	"github.com/Bendifallah-Rami/bawaba/internal/database"
+	"github.com/Bendifallah-Rami/bawaba/internal/provider"
 	"github.com/Bendifallah-Rami/bawaba/internal/proxy"
 	"github.com/Bendifallah-Rami/bawaba/internal/ratelimit"
 )
@@ -61,6 +62,14 @@ func run() error {
 	defer redisClient.Close()
 	slog.Info("connected to Redis")
 
+	providers := map[string]provider.Provider{
+		"fake": provider.NewOpenAI(modelURL, ""),
+	}
+	if key := os.Getenv("GEMINI_API_KEY"); key != "" {
+		providers["gemini"] = provider.NewOpenAI(provider.GeminiURL, key)
+		slog.Info("Gemini is enabled")
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if err := pool.Ping(r.Context()); err != nil {
@@ -69,7 +78,7 @@ func run() error {
 		}
 		w.Write([]byte("ok\n"))
 	})
-	chat := proxy.ChatHandler(pool, budget.New(pool, redisClient), modelURL)
+	chat := proxy.ChatHandler(pool, budget.New(pool, redisClient), providers)
 	mux.Handle("POST /v1/chat/completions", auth.RequireKey(pool, ratelimit.Limit(redisClient, chat)))
 
 	server := &http.Server{

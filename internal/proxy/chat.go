@@ -18,33 +18,25 @@ import (
 	"github.com/Bendifallah-Rami/bawaba/internal/auth"
 	"github.com/Bendifallah-Rami/bawaba/internal/budget"
 	"github.com/Bendifallah-Rami/bawaba/internal/catalog"
+	"github.com/Bendifallah-Rami/bawaba/internal/provider"
 	"github.com/Bendifallah-Rami/bawaba/internal/usage"
 )
 
-const (
-	maxBodyBytes  = 1 << 20 // 1 MB
-	headerTimeout = 2 * time.Minute
-)
+const maxBodyBytes = 1 << 20 // 1 MB
 
 // errClientGone means we could not write to the client.
 var errClientGone = errors.New("client is gone")
 
 type chatHandler struct {
-	pool     *pgxpool.Pool
-	budgets  *budget.Budgets
-	modelURL string
-	client   *http.Client
+	pool      *pgxpool.Pool
+	budgets   *budget.Budgets
+	providers map[string]provider.Provider
 }
 
-// ChatHandler forwards chat requests to modelURL, streams the answer back and
-// saves what each request used.
-func ChatHandler(pool *pgxpool.Pool, budgets *budget.Budgets, modelURL string) http.Handler {
-	// This limits only the wait for the response headers. We do not set
-	// http.Client.Timeout, because it would also cut long answers.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = headerTimeout
-
-	return &chatHandler{pool: pool, budgets: budgets, modelURL: modelURL, client: &http.Client{Transport: transport}}
+// ChatHandler sends each chat request to the provider of its model, streams the
+// answer back and saves what it used. The key of providers is models.provider.
+func ChatHandler(pool *pgxpool.Pool, budgets *budget.Budgets, providers map[string]provider.Provider) http.Handler {
+	return &chatHandler{pool: pool, budgets: budgets, providers: providers}
 }
 
 func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +81,13 @@ func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	chosen, ok := h.providers[model.Provider]
+	if !ok {
+		slog.Error("model has no configured provider", "model", req.model, "provider", model.Provider)
+		http.Error(w, "model is not available", http.StatusServiceUnavailable)
+		return
+	}
+
 	requestID := uuid.New()
 	w.Header().Set("X-Request-Id", requestID.String())
 
@@ -114,7 +113,7 @@ func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res := h.forward(w, r, req)
+	res := h.forward(w, r, chosen, req)
 
 	event := usage.Event{
 		RequestID:    requestID,
@@ -155,20 +154,8 @@ type result struct {
 	cutConnection bool
 }
 
-// forward sends the request to the model and the answer to the client.
-func (h *chatHandler) forward(w http.ResponseWriter, r *http.Request, req chatRequest) result {
-	// r.Context() is cancelled when the client disconnects, which also
-	// cancels this call to the model.
-	modelReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.modelURL, bytes.NewReader(req.body))
-	if err != nil {
-		slog.Error("cannot create model request", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return result{status: usage.Failed}
-	}
-	// Client headers are not copied: its Authorization header holds a
-	// Bawaba key, which the provider must never see.
-	modelReq.Header.Set("Content-Type", "application/json")
-
+// forward sends the request to the provider and the answer to the client.
+func (h *chatHandler) forward(w http.ResponseWriter, r *http.Request, p provider.Provider, req chatRequest) result {
 	var m meter
 	finish := func(status string) result {
 		counts, estimated := m.result(req.inputText)
@@ -184,14 +171,23 @@ func (h *chatHandler) forward(w http.ResponseWriter, r *http.Request, req chatRe
 		return result{status: usage.Failed}
 	}
 
-	resp, err := h.client.Do(modelReq)
+	// r.Context() is cancelled when the client disconnects, which also
+	// cancels this call to the model.
+	resp, err := p.Chat(r.Context(), req.body)
 	if err != nil {
 		return unreachable(err)
 	}
 	defer resp.Body.Close()
 
-	contentType := resp.Header.Get("Content-Type")
-	isStream := resp.StatusCode == http.StatusOK && strings.HasPrefix(contentType, "text/event-stream")
+	if resp.Status == http.StatusUnauthorized || resp.Status == http.StatusForbidden {
+		// Our key at the provider is wrong. If we passed this on, clients
+		// would think that their Bawaba key is wrong.
+		slog.Error("provider refused our API key", "status", resp.Status)
+		http.Error(w, "model is not available", http.StatusBadGateway)
+		return result{status: usage.Failed}
+	}
+
+	isStream := resp.Status == http.StatusOK && strings.HasPrefix(resp.ContentType, "text/event-stream")
 
 	// A normal answer arrives in one piece, so we read it before replying.
 	var answer []byte
@@ -201,14 +197,14 @@ func (h *chatHandler) forward(w http.ResponseWriter, r *http.Request, req chatRe
 		}
 	}
 
-	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Type", resp.ContentType)
 	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(resp.StatusCode)
+	w.WriteHeader(resp.Status)
 
 	if !isStream {
 		w.Write(answer)
-		if resp.StatusCode != http.StatusOK {
-			slog.Error("model returned an error", "status", resp.StatusCode)
+		if resp.Status != http.StatusOK {
+			slog.Error("model returned an error", "status", resp.Status)
 			return result{status: usage.Failed}
 		}
 		m.observe(answer)
