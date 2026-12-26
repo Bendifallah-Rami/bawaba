@@ -85,6 +85,21 @@ func parseRequest(body []byte) (chatRequest, error) {
 	return req, nil
 }
 
+// cacheable reports whether the client wants the same answer each time. With a
+// higher temperature, it expects a new answer for the same question.
+func (r chatRequest) cacheable() bool {
+	var temperature *float64
+	err := json.Unmarshal(r.fields["temperature"], &temperature)
+	return err == nil && temperature != nil && *temperature == 0
+}
+
+// identity returns the same bytes for two requests that must get the same
+// answer. JSON maps are written in sorted order.
+func (r chatRequest) identity() ([]byte, error) {
+	body, err := json.Marshal(r.fields)
+	return fmt.Appendf(body, "|%t", r.wantsUsage), err
+}
+
 // bodyFor returns what we send to the model with this name.
 func (r chatRequest) bodyFor(model string) ([]byte, error) {
 	name, err := json.Marshal(model)

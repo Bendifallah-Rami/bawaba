@@ -14,10 +14,12 @@ import (
 
 	"github.com/Bendifallah-Rami/bawaba/internal/auth"
 	"github.com/Bendifallah-Rami/bawaba/internal/budget"
+	"github.com/Bendifallah-Rami/bawaba/internal/cache"
 	"github.com/Bendifallah-Rami/bawaba/internal/database"
 	"github.com/Bendifallah-Rami/bawaba/internal/provider"
 	"github.com/Bendifallah-Rami/bawaba/internal/proxy"
 	"github.com/Bendifallah-Rami/bawaba/internal/ratelimit"
+	"github.com/Bendifallah-Rami/bawaba/internal/usage"
 )
 
 func main() {
@@ -81,7 +83,17 @@ func run() error {
 		}
 		w.Write([]byte("ok\n"))
 	})
-	chat := proxy.ChatHandler(pool, budget.New(pool, redisClient), providers)
+	budgets := budget.New(pool, redisClient)
+	queue := usage.NewQueue(pool, budgets)
+	defer queue.Close() // runs before the connections above are closed
+
+	chat := proxy.ChatHandler(proxy.Options{
+		Pool:      pool,
+		Budgets:   budgets,
+		Usage:     queue,
+		Cache:     cache.New(redisClient),
+		Providers: providers,
+	})
 	mux.Handle("POST /v1/chat/completions", auth.RequireKey(pool, ratelimit.Limit(redisClient, chat)))
 
 	server := &http.Server{
