@@ -36,6 +36,10 @@ func run() error {
 	if modelURL == "" {
 		return errors.New("MODEL_URL is not set")
 	}
+	redisURL := os.Getenv("REDIS_URL")
+	if redisURL == "" {
+		return errors.New("REDIS_URL is not set")
+	}
 
 	// ctx is cancelled when you press Ctrl+C.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -47,6 +51,13 @@ func run() error {
 	}
 	defer pool.Close()
 	slog.Info("connected to PostgreSQL")
+
+	redisClient, err := database.ConnectRedis(ctx, redisURL)
+	if err != nil {
+		return err
+	}
+	defer redisClient.Close()
+	slog.Info("connected to Redis")
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
