@@ -4,19 +4,18 @@ package proxy
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 	"uuid"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Bendifallah-Rami/bawaba/internal/auth"
+	"github.com/Bendifallah-Rami/bawaba/internal/breaker"
 	"github.com/Bendifallah-Rami/bawaba/internal/budget"
 	"github.com/Bendifallah-Rami/bawaba/internal/catalog"
 	"github.com/Bendifallah-Rami/bawaba/internal/provider"
@@ -32,6 +31,7 @@ type chatHandler struct {
 	pool      *pgxpool.Pool
 	budgets   *budget.Budgets
 	providers map[string]provider.Provider
+	breakers  breaker.Group
 }
 
 // ChatHandler sends each chat request to a provider of its model, streams the
@@ -156,13 +156,6 @@ func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// target is a model that can answer the request.
-type target struct {
-	model    catalog.Model
-	provider provider.Provider
-	body     []byte
-}
-
 // result says how the request ended.
 type result struct {
 	model         catalog.Model // the last model we tried
@@ -177,25 +170,46 @@ type result struct {
 // get two different answers glued together.
 func (h *chatHandler) forward(w http.ResponseWriter, r *http.Request, targets []target, req chatRequest) result {
 	for i, t := range targets {
+		br := h.breakers.For(t.model.ID)
+		if !br.Allow() {
+			slog.Warn("model skipped, it failed too often", "model", t.model.Name)
+			continue
+		}
+
 		// r.Context() is cancelled when the client disconnects, which also
 		// cancels this call to the model.
-		rep, err := call(r.Context(), t)
+		rep, err := call(r.Context(), t, req.stream)
+		isLast := i == len(targets)-1
+		if isLast && shouldRetry(rep, err) { // no other model left, so try again once
+			if err == nil {
+				rep.close()
+			}
+			pause(r.Context())
+			rep, err = call(r.Context(), t, req.stream)
+		}
+
 		if err != nil && r.Context().Err() != nil {
+			br.Release()
 			var m meter
 			counts, estimated := m.result(req.inputText)
 			return result{model: t.model, status: usage.Cancelled, counts: counts, estimated: estimated}
 		}
 
-		isLast := i == len(targets)-1
-		if err == nil && (isLast || !shouldSwitch(rep.status)) {
-			defer rep.body.Close()
+		failed := err != nil || shouldSwitch(rep.status)
+		if failed {
+			br.Failure()
+		} else {
+			br.Success()
+		}
+		if err == nil && (isLast || !failed) {
+			defer rep.close()
 			res := send(w, r, rep, req)
 			res.model = t.model
 			return res
 		}
 
 		if err == nil {
-			rep.body.Close()
+			rep.close()
 			err = fmt.Errorf("status %d", rep.status)
 		}
 		slog.Error("model call failed", "model", t.model.Name, "switching", !isLast, "error", err)
@@ -203,51 +217,6 @@ func (h *chatHandler) forward(w http.ResponseWriter, r *http.Request, targets []
 
 	http.Error(w, "model is unreachable", http.StatusBadGateway)
 	return result{model: targets[len(targets)-1].model, status: usage.Failed}
-}
-
-// shouldSwitch reports whether another model could do better. A 400 means that
-// the request itself is wrong, so every model would refuse it.
-func shouldSwitch(status int) bool {
-	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden, // our key is wrong
-		http.StatusNotFound, // the provider does not know this model
-		http.StatusRequestTimeout, http.StatusTooManyRequests:
-		return true
-	}
-	return status >= 500
-}
-
-// reply is an answer that has started to arrive.
-type reply struct {
-	status      int
-	contentType string
-	stream      *bufio.Reader // nil if this is not a stream
-	answer      []byte        // the full answer if this is not a stream
-	body        io.Closer
-}
-
-// call asks one model and waits for the start of its answer.
-func call(ctx context.Context, t target) (*reply, error) {
-	resp, err := t.provider.Chat(ctx, t.body)
-	if err != nil {
-		return nil, err
-	}
-	rep := &reply{status: resp.Status, contentType: resp.ContentType, body: resp.Body}
-
-	if resp.Status == http.StatusOK && strings.HasPrefix(resp.ContentType, "text/event-stream") {
-		// Wait for the first byte without consuming it. If the model fails
-		// here, the client has received nothing, so we can still switch.
-		rep.stream = bufio.NewReader(resp.Body)
-		_, err = rep.stream.Peek(1)
-	} else {
-		// A normal answer arrives in one piece, so we read it completely.
-		rep.answer, err = io.ReadAll(resp.Body)
-	}
-	if err != nil {
-		resp.Body.Close()
-		return nil, fmt.Errorf("no answer: %w", err)
-	}
-	return rep, nil
 }
 
 // send copies the answer to the client and counts what it used.

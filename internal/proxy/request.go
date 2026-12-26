@@ -12,6 +12,7 @@ const maxAnswers = 128 // same as OpenAI
 // chatRequest is what the gateway needs to know about a client request.
 type chatRequest struct {
 	model      string
+	stream     bool
 	wantsUsage bool   // the client asked for token counts in the stream
 	inputText  string // used only to estimate tokens
 	maxOutput  int    // limit chosen by the client, 0 = none
@@ -55,13 +56,12 @@ func parseRequest(body []byte) (chatRequest, error) {
 	}
 	req.answers = max(answers, 1)
 
-	var stream bool
 	if raw, ok := fields["stream"]; ok {
-		if err := json.Unmarshal(raw, &stream); err != nil {
+		if err := json.Unmarshal(raw, &req.stream); err != nil {
 			return chatRequest{}, errors.New("the stream field is invalid")
 		}
 	}
-	if stream {
+	if req.stream {
 		options := map[string]any{}
 		if raw, ok := fields["stream_options"]; ok {
 			if err := json.Unmarshal(raw, &options); err != nil {

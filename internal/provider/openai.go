@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"time"
 )
@@ -10,7 +11,7 @@ import (
 // GeminiURL is Google's address for requests in the OpenAI format.
 const GeminiURL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 
-const headerTimeout = 2 * time.Minute
+const connectTimeout = 5 * time.Second
 
 // OpenAI is any provider that accepts the OpenAI format, so it does not
 // translate anything.
@@ -22,10 +23,10 @@ type OpenAI struct {
 
 // NewOpenAI returns a provider. An empty apiKey means that it needs none.
 func NewOpenAI(url, apiKey string) *OpenAI {
-	// This limits only the wait for the response headers. We do not set
-	// http.Client.Timeout, because it would also cut long answers.
+	// This limits only the connection. The caller limits the answer with ctx. We do
+	// not set http.Client.Timeout, because it would also cut long answers.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = headerTimeout
+	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
 
 	return &OpenAI{url: url, apiKey: apiKey, client: &http.Client{Transport: transport}}
 }
