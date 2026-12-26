@@ -182,3 +182,8 @@ func logLost(e Event, err error) {
 		"price_id", e.PriceID, "input_tokens", e.InputTokens, "output_tokens", e.OutputTokens,
 		"latency_ms", e.Latency.Milliseconds(), "status", e.Status, "finished_at", e.FinishedAt, "error", err)
 }
+
+// Len returns the number of events that wait to be saved.
+func (q *Queue) Len() int {
+	return len(q.events)
+}

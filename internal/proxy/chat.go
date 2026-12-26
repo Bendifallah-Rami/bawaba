@@ -19,6 +19,7 @@ import (
 	"github.com/Bendifallah-Rami/bawaba/internal/budget"
 	"github.com/Bendifallah-Rami/bawaba/internal/cache"
 	"github.com/Bendifallah-Rami/bawaba/internal/catalog"
+	"github.com/Bendifallah-Rami/bawaba/internal/metrics"
 	"github.com/Bendifallah-Rami/bawaba/internal/provider"
 	"github.com/Bendifallah-Rami/bawaba/internal/usage"
 )
@@ -154,6 +155,7 @@ func (h *chatHandler) answerOnce(w http.ResponseWriter, r *http.Request, j job) 
 			return
 		}
 		if flight.Answer != nil {
+			metrics.Cache.WithLabelValues("shared").Inc()
 			sendCached(w, j, flight.Answer)
 		} else {
 			h.answer(w, r, j) // the leader failed or left, so we do not wait again
@@ -169,9 +171,11 @@ func (h *chatHandler) answerOnce(w http.ResponseWriter, r *http.Request, j job) 
 		slog.Error("cannot read cache", "error", err) // continue without it
 	}
 	if answer != nil {
+		metrics.Cache.WithLabelValues("hit").Inc()
 		sendCached(w, j, answer)
 		return
 	}
+	metrics.Cache.WithLabelValues("miss").Inc()
 	answer = h.answer(w, r, j)
 	if answer != nil {
 		if err := h.Cache.Set(r.Context(), key, answer); err != nil {
@@ -208,7 +212,7 @@ func (h *chatHandler) answer(w http.ResponseWriter, r *http.Request, j job) *cac
 		return nil
 	}
 
-	res := h.forward(w, r, j.targets, j.req)
+	res := h.forward(w, r, j)
 
 	event := usage.Event{
 		RequestID:    j.id,
@@ -226,6 +230,11 @@ func (h *chatHandler) answer(w http.ResponseWriter, r *http.Request, j job) *cac
 		"model", res.model.Name, "status", res.status, "input_tokens", res.counts.Input,
 		"output_tokens", res.counts.Output, "estimated", res.estimated, "latency_ms", event.Latency.Milliseconds())
 	h.Usage.Add(event)
+
+	metrics.Answers.WithLabelValues(res.model.Name, res.status).Inc()
+	metrics.Duration.WithLabelValues(res.model.Name).Observe(event.Latency.Seconds())
+	metrics.Tokens.WithLabelValues(res.model.Name, "input").Add(float64(res.counts.Input))
+	metrics.Tokens.WithLabelValues(res.model.Name, "output").Add(float64(res.counts.Output))
 
 	if res.cutConnection {
 		// The 200 status is already sent, so the only way to signal the
@@ -248,11 +257,13 @@ type result struct {
 // forward tries the targets in order and sends the first good answer to the
 // client. It switches only before anything was sent: later, the client would
 // get two different answers glued together.
-func (h *chatHandler) forward(w http.ResponseWriter, r *http.Request, targets []target, req chatRequest) result {
+func (h *chatHandler) forward(w http.ResponseWriter, r *http.Request, j job) result {
+	targets, req := j.targets, j.req
 	for i, t := range targets {
 		br := h.breakers.For(t.model.ID)
 		if !br.Allow() {
 			slog.Warn("model skipped, it failed too often", "model", t.model.Name)
+			metrics.ModelSkips.WithLabelValues(t.model.Name).Inc()
 			continue
 		}
 
@@ -278,11 +289,13 @@ func (h *chatHandler) forward(w http.ResponseWriter, r *http.Request, targets []
 		failed := err != nil || shouldSwitch(rep.status)
 		if failed {
 			br.Failure()
+			metrics.ModelFailures.WithLabelValues(t.model.Name).Inc()
 		} else {
 			br.Success()
 		}
 		if err == nil && (isLast || !failed) {
 			defer rep.close()
+			metrics.FirstByte.WithLabelValues(t.model.Name).Observe(time.Since(j.start).Seconds())
 			res := send(w, r, rep, req)
 			res.model = t.model
 			return res

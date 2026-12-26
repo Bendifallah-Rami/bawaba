@@ -11,7 +11,10 @@ import (
 // GeminiURL is Google's address for requests in the OpenAI format.
 const GeminiURL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 
-const connectTimeout = 5 * time.Second
+const (
+	connectTimeout = 5 * time.Second
+	idleConns      = 200 // connections we keep open for the next requests
+)
 
 // OpenAI is any provider that accepts the OpenAI format, so it does not
 // translate anything.
@@ -27,6 +30,9 @@ func NewOpenAI(url, apiKey string) *OpenAI {
 	// not set http.Client.Timeout, because it would also cut long answers.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
+	// Go keeps only 2 idle connections per server by default. With many clients,
+	// many requests would then open a new one, which is slow.
+	transport.MaxIdleConns, transport.MaxIdleConnsPerHost = idleConns, idleConns
 
 	return &OpenAI{url: url, apiKey: apiKey, client: &http.Client{Transport: transport}}
 }

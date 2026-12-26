@@ -16,6 +16,7 @@ import (
 	"github.com/Bendifallah-Rami/bawaba/internal/budget"
 	"github.com/Bendifallah-Rami/bawaba/internal/cache"
 	"github.com/Bendifallah-Rami/bawaba/internal/database"
+	"github.com/Bendifallah-Rami/bawaba/internal/metrics"
 	"github.com/Bendifallah-Rami/bawaba/internal/provider"
 	"github.com/Bendifallah-Rami/bawaba/internal/proxy"
 	"github.com/Bendifallah-Rami/bawaba/internal/ratelimit"
@@ -94,7 +95,17 @@ func run() error {
 		Cache:     cache.New(redisClient),
 		Providers: providers,
 	})
-	mux.Handle("POST /v1/chat/completions", auth.RequireKey(pool, ratelimit.Limit(redisClient, chat)))
+	mux.Handle("POST /v1/chat/completions", metrics.Count(auth.RequireKey(pool, ratelimit.Limit(redisClient, chat))))
+	metrics.WatchQueue(queue.Len)
+
+	// Only programs on this machine can reach this address.
+	internal := &http.Server{Addr: "127.0.0.1:6060", Handler: metrics.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	defer internal.Close()
+	go func() {
+		if err := internal.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("metrics are not available", "error", err)
+		}
+	}()
 
 	server := &http.Server{
 		Addr:              ":8080",
