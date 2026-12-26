@@ -48,10 +48,10 @@ func ChatHandler(pool *pgxpool.Pool, modelURL string) http.Handler {
 func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
-	keyID, ok := auth.KeyID(r.Context())
+	key, ok := auth.KeyFrom(r.Context())
 	if !ok {
 		// Only possible if this route is not behind auth.RequireKey.
-		slog.Error("chat request without an API key ID")
+		slog.Error("chat request without an API key")
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -94,7 +94,7 @@ func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	event := usage.Event{
 		RequestID:    requestID,
-		KeyID:        keyID,
+		KeyID:        key.ID,
 		ModelID:      model.ID,
 		PriceID:      model.PriceID,
 		InputTokens:  res.counts.Input,
@@ -102,7 +102,7 @@ func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Latency:      time.Since(start),
 		Status:       res.status,
 	}
-	log := slog.With("request_id", requestID, "key_id", keyID, "model", req.model, "status", res.status,
+	log := slog.With("request_id", requestID, "key_id", key.ID, "model", req.model, "status", res.status,
 		"input_tokens", res.counts.Input, "output_tokens", res.counts.Output, "estimated", res.estimated,
 		"latency_ms", event.Latency.Milliseconds())
 	if err := usage.Save(r.Context(), h.pool, event); err != nil {

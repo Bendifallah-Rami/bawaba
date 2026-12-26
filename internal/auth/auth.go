@@ -19,7 +19,7 @@ const lookupTimeout = 5 * time.Second
 
 // A key is valid if it exists, is not revoked or expired, and its tenant is active.
 const validKeyQuery = `
-SELECT k.id
+SELECT k.id, COALESCE(k.rate_limit_per_minute, 0)
 FROM api_keys k
 JOIN tenants t ON t.id = k.tenant_id
 WHERE k.key_hash = $1
@@ -30,22 +30,28 @@ WHERE k.key_hash = $1
 // contextKey is private, so no other package can read or replace our value.
 type contextKey struct{}
 
-// KeyID returns the ID of the API key that RequireKey accepted.
-func KeyID(ctx context.Context) (int64, bool) {
-	id, ok := ctx.Value(contextKey{}).(int64)
-	return id, ok
+// Key is the API key that made the request.
+type Key struct {
+	ID             int64
+	LimitPerMinute int // 0 = no limit
+}
+
+// KeyFrom returns the API key that RequireKey accepted.
+func KeyFrom(ctx context.Context) (Key, bool) {
+	key, ok := ctx.Value(contextKey{}).(Key)
+	return key, ok
 }
 
 // RequireKey calls next only if the request has a valid API key.
 func RequireKey(pool *pgxpool.Pool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key, ok := bearerToken(r)
+		token, ok := bearerToken(r)
 		if !ok {
 			unauthorized(w)
 			return
 		}
 
-		id, err := findKey(r.Context(), pool, key)
+		key, err := findKey(r.Context(), pool, token)
 		if errors.Is(err, pgx.ErrNoRows) {
 			unauthorized(w)
 			return
@@ -63,20 +69,20 @@ func RequireKey(pool *pgxpool.Pool, next http.Handler) http.Handler {
 
 		// The new context is a child of the request's, so it is still
 		// cancelled when the client leaves.
-		ctx := context.WithValue(r.Context(), contextKey{}, id)
+		ctx := context.WithValue(r.Context(), contextKey{}, key)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-// findKey returns the ID of a valid key, or pgx.ErrNoRows.
-func findKey(ctx context.Context, pool *pgxpool.Pool, key string) (int64, error) {
+// findKey returns a valid key, or pgx.ErrNoRows.
+func findKey(ctx context.Context, pool *pgxpool.Pool, token string) (Key, error) {
 	// This timeout covers only the lookup, not the answer that follows.
 	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
 
-	var id int64
-	err := pool.QueryRow(ctx, validKeyQuery, apikey.Hash(key)).Scan(&id)
-	return id, err
+	var key Key
+	err := pool.QueryRow(ctx, validKeyQuery, apikey.Hash(token)).Scan(&key.ID, &key.LimitPerMinute)
+	return key, err
 }
 
 // bearerToken reads the key from "Authorization: Bearer <key>".

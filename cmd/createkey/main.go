@@ -1,6 +1,6 @@
 // Command createkey creates an API key for a tenant and shows it once.
 //
-// Usage: go run ./cmd/createkey -tenant acme
+// Usage: go run ./cmd/createkey -tenant acme -limit 60
 package main
 
 import (
@@ -28,11 +28,16 @@ func main() {
 
 func run() error {
 	tenantFlag := flag.String("tenant", "", "tenant name (created if it does not exist)")
+	limit := flag.Int("limit", 60, "maximum requests per minute, 0 = no limit")
 	flag.Parse()
 
 	tenant := strings.TrimSpace(*tenantFlag)
 	if tenant == "" {
 		return errors.New("tenant name is missing, use: -tenant acme")
+	}
+
+	if *limit < 0 {
+		return errors.New("limit cannot be negative")
 	}
 
 	_ = godotenv.Load()
@@ -55,7 +60,7 @@ func run() error {
 
 	// One transaction: if saving the key fails, a new tenant is not kept either.
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		created, err = saveKey(ctx, tx, tenant, apikey.Hash(key))
+		created, err = saveKey(ctx, tx, tenant, apikey.Hash(key), *limit)
 		return err
 	})
 	if err != nil {
@@ -73,7 +78,7 @@ func run() error {
 
 // saveKey stores the key hash, creating the tenant first if needed.
 // It reports whether the tenant is new.
-func saveKey(ctx context.Context, tx pgx.Tx, tenant string, hash []byte) (created bool, err error) {
+func saveKey(ctx context.Context, tx pgx.Tx, tenant string, hash []byte, limit int) (created bool, err error) {
 	tag, err := tx.Exec(ctx,
 		`INSERT INTO tenants (name) VALUES ($1) ON CONFLICT (name) DO NOTHING`, tenant)
 	if err != nil {
@@ -90,7 +95,9 @@ func saveKey(ctx context.Context, tx pgx.Tx, tenant string, hash []byte) (create
 		return false, fmt.Errorf("tenant %q is %s", tenant, status)
 	}
 
-	_, err = tx.Exec(ctx, `INSERT INTO api_keys (tenant_id, key_hash) VALUES ($1, $2)`, id, hash)
+	_, err = tx.Exec(ctx,
+		`INSERT INTO api_keys (tenant_id, key_hash, rate_limit_per_minute) VALUES ($1, $2, NULLIF($3::int, 0))`,
+		id, hash, limit)
 	if err != nil {
 		return false, fmt.Errorf("cannot save key: %w", err)
 	}
