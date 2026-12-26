@@ -65,6 +65,9 @@ func run() error {
 	providers := map[string]provider.Provider{
 		"fake": provider.NewOpenAI(modelURL, ""),
 	}
+	if url := os.Getenv("BACKUP_MODEL_URL"); url != "" {
+		providers["fake-backup"] = provider.NewOpenAI(url, "")
+	}
 	if key := os.Getenv("GEMINI_API_KEY"); key != "" {
 		providers["gemini"] = provider.NewOpenAI(provider.GeminiURL, key)
 		slog.Info("Gemini is enabled")
