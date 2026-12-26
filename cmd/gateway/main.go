@@ -12,6 +12,7 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"github.com/Bendifallah-Rami/bawaba/internal/auth"
 	"github.com/Bendifallah-Rami/bawaba/internal/database"
 	"github.com/Bendifallah-Rami/bawaba/internal/proxy"
 )
@@ -55,7 +56,7 @@ func run() error {
 		}
 		w.Write([]byte("ok\n"))
 	})
-	mux.Handle("POST /v1/chat/completions", proxy.ChatHandler(modelURL))
+	mux.Handle("POST /v1/chat/completions", auth.RequireKey(pool, proxy.ChatHandler(modelURL)))
 
 	server := &http.Server{
 		Addr:              ":8080",
