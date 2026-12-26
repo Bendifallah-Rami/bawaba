@@ -19,7 +19,7 @@ const lookupTimeout = 5 * time.Second
 
 // A key is valid if it exists, is not revoked or expired, and its tenant is active.
 const validKeyQuery = `
-SELECT k.id, COALESCE(k.rate_limit_per_minute, 0)
+SELECT k.id, k.tenant_id, COALESCE(k.rate_limit_per_minute, 0)
 FROM api_keys k
 JOIN tenants t ON t.id = k.tenant_id
 WHERE k.key_hash = $1
@@ -33,6 +33,7 @@ type contextKey struct{}
 // Key is the API key that made the request.
 type Key struct {
 	ID             int64
+	TenantID       int64
 	LimitPerMinute int // 0 = no limit
 }
 
@@ -81,7 +82,7 @@ func findKey(ctx context.Context, pool *pgxpool.Pool, token string) (Key, error)
 	defer cancel()
 
 	var key Key
-	err := pool.QueryRow(ctx, validKeyQuery, apikey.Hash(token)).Scan(&key.ID, &key.LimitPerMinute)
+	err := pool.QueryRow(ctx, validKeyQuery, apikey.Hash(token)).Scan(&key.ID, &key.TenantID, &key.LimitPerMinute)
 	return key, err
 }
 

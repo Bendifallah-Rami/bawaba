@@ -13,6 +13,7 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/Bendifallah-Rami/bawaba/internal/auth"
+	"github.com/Bendifallah-Rami/bawaba/internal/budget"
 	"github.com/Bendifallah-Rami/bawaba/internal/database"
 	"github.com/Bendifallah-Rami/bawaba/internal/proxy"
 	"github.com/Bendifallah-Rami/bawaba/internal/ratelimit"
@@ -68,7 +69,8 @@ func run() error {
 		}
 		w.Write([]byte("ok\n"))
 	})
-	mux.Handle("POST /v1/chat/completions", auth.RequireKey(pool, ratelimit.Limit(redisClient, proxy.ChatHandler(pool, modelURL))))
+	chat := proxy.ChatHandler(pool, budget.New(pool, redisClient), modelURL)
+	mux.Handle("POST /v1/chat/completions", auth.RequireKey(pool, ratelimit.Limit(redisClient, chat)))
 
 	server := &http.Server{
 		Addr:              ":8080",
