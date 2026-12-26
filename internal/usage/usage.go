@@ -3,7 +3,6 @@ package usage
 
 import (
 	"context"
-	"errors"
 	"time"
 	"uuid"
 
@@ -39,22 +38,19 @@ SELECT $1, $2, $3, $5::int, $6::int,
        ($5::int * p.input_usd_per_million + $6::int * p.output_usd_per_million) / 1000000,
        $7, $8
 FROM model_prices p
-WHERE p.id = $4`
+WHERE p.id = $4
+RETURNING ceil(cost_usd * 1000000000)::bigint`
 
-// Save stores the event, even if ctx is already cancelled.
-func Save(ctx context.Context, pool *pgxpool.Pool, e Event) error {
+// Save stores the event, even if ctx is already cancelled. It returns the cost in
+// nano-dollars.
+func Save(ctx context.Context, pool *pgxpool.Pool, e Event) (int64, error) {
 	// When the client leaves, its context is cancelled, but the tokens must
 	// still be billed. So we ignore that cancellation and use our own limit.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
 
-	tag, err := pool.Exec(ctx, saveQuery, e.RequestID.String(), e.KeyID, e.ModelID, e.PriceID,
-		e.InputTokens, e.OutputTokens, e.Latency.Milliseconds(), e.Status)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() != 1 {
-		return errors.New("price not found")
-	}
-	return nil
+	var cost int64
+	err := pool.QueryRow(ctx, saveQuery, e.RequestID.String(), e.KeyID, e.ModelID, e.PriceID,
+		e.InputTokens, e.OutputTokens, e.Latency.Milliseconds(), e.Status).Scan(&cost)
+	return cost, err
 }

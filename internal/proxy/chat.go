@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Bendifallah-Rami/bawaba/internal/auth"
+	"github.com/Bendifallah-Rami/bawaba/internal/budget"
 	"github.com/Bendifallah-Rami/bawaba/internal/catalog"
 	"github.com/Bendifallah-Rami/bawaba/internal/usage"
 )
@@ -30,19 +31,20 @@ var errClientGone = errors.New("client is gone")
 
 type chatHandler struct {
 	pool     *pgxpool.Pool
+	budgets  *budget.Budgets
 	modelURL string
 	client   *http.Client
 }
 
 // ChatHandler forwards chat requests to modelURL, streams the answer back and
 // saves what each request used.
-func ChatHandler(pool *pgxpool.Pool, modelURL string) http.Handler {
+func ChatHandler(pool *pgxpool.Pool, budgets *budget.Budgets, modelURL string) http.Handler {
 	// This limits only the wait for the response headers. We do not set
 	// http.Client.Timeout, because it would also cut long answers.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = headerTimeout
 
-	return &chatHandler{pool: pool, modelURL: modelURL, client: &http.Client{Transport: transport}}
+	return &chatHandler{pool: pool, budgets: budgets, modelURL: modelURL, client: &http.Client{Transport: transport}}
 }
 
 func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -90,6 +92,28 @@ func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestID := uuid.New()
 	w.Header().Set("X-Request-Id", requestID.String())
 
+	maxInput, maxOutput := req.maxTokens(model.ContextSize)
+	reservation, err := h.budgets.Reserve(r.Context(), budget.Request{
+		ID:        requestID.String(),
+		TenantID:  key.TenantID,
+		PriceID:   model.PriceID,
+		MaxInput:  maxInput,
+		MaxOutput: maxOutput,
+	})
+	if errors.Is(err, budget.ErrExceeded) {
+		http.Error(w, "not enough budget left for the maximum cost of this request", http.StatusPaymentRequired)
+		return
+	}
+	if err != nil {
+		if r.Context().Err() != nil {
+			return // the client left, nobody is waiting for an answer
+		}
+		// We cannot check the budget, so we refuse: this protects money.
+		slog.Error("cannot check budget", "error", err)
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
 	res := h.forward(w, r, req)
 
 	event := usage.Event{
@@ -105,10 +129,15 @@ func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	log := slog.With("request_id", requestID, "key_id", key.ID, "model", req.model, "status", res.status,
 		"input_tokens", res.counts.Input, "output_tokens", res.counts.Output, "estimated", res.estimated,
 		"latency_ms", event.Latency.Milliseconds())
-	if err := usage.Save(r.Context(), h.pool, event); err != nil {
+
+	cost, err := usage.Save(r.Context(), h.pool, event)
+	if err != nil {
+		// The real cost is unknown, so the reservation stays until it expires.
 		log.Error("cannot save usage", "error", err)
+	} else if err := h.budgets.Settle(r.Context(), reservation, cost); err != nil {
+		log.Error("cannot settle budget", "cost_nano_usd", cost, "error", err)
 	} else {
-		log.Info("usage saved")
+		log.Info("usage saved", "reserved_nano_usd", reservation.Amount, "cost_nano_usd", cost)
 	}
 
 	if res.cutConnection {

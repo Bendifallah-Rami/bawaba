@@ -3,13 +3,18 @@ package proxy
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 )
+
+const maxAnswers = 128 // same as OpenAI
 
 // chatRequest is what the gateway needs to know about a client request.
 type chatRequest struct {
 	model      string
 	wantsUsage bool   // the client asked for token counts in the stream
 	inputText  string // used only to estimate tokens
+	maxOutput  int    // limit chosen by the client, 0 = none
+	answers    int    // number of answers asked for ("n")
 	body       []byte // what we send to the model
 }
 
@@ -28,6 +33,26 @@ func parseRequest(body []byte) (chatRequest, error) {
 		return chatRequest{}, errors.New("the model field is missing or invalid")
 	}
 	req.inputText = messagesText(fields["messages"])
+
+	// OpenAI has an old and a new name for the same limit.
+	oldLimit, err := optionalInt(fields, "max_tokens")
+	if err != nil {
+		return chatRequest{}, err
+	}
+	newLimit, err := optionalInt(fields, "max_completion_tokens")
+	if err != nil {
+		return chatRequest{}, err
+	}
+	req.maxOutput = max(oldLimit, newLimit)
+
+	answers, err := optionalInt(fields, "n")
+	if err != nil {
+		return chatRequest{}, err
+	}
+	if answers > maxAnswers {
+		return chatRequest{}, fmt.Errorf("the n field cannot be above %d", maxAnswers)
+	}
+	req.answers = max(answers, 1)
 
 	var stream bool
 	if raw, ok := fields["stream"]; ok {
@@ -55,9 +80,33 @@ func parseRequest(body []byte) (chatRequest, error) {
 		fields["stream_options"] = raw
 	}
 
-	var err error
 	req.body, err = json.Marshal(fields)
 	return req, err
+}
+
+// maxTokens returns the most tokens this request can use.
+func (r chatRequest) maxTokens(contextSize int) (input, output int) {
+	// A token is at least one byte, so text never has more tokens than bytes.
+	input = min(len(r.body), contextSize)
+
+	output = contextSize
+	if r.maxOutput > 0 {
+		output = min(r.maxOutput, contextSize)
+	}
+	return input, output * r.answers
+}
+
+// optionalInt reads a whole number above 0. It returns 0 if the field is absent.
+func optionalInt(fields map[string]json.RawMessage, name string) (int, error) {
+	raw, ok := fields[name]
+	if !ok || string(raw) == "null" {
+		return 0, nil
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil || n < 1 {
+		return 0, fmt.Errorf("the %s field must be a whole number above 0", name)
+	}
+	return n, nil
 }
 
 // messagesText joins the text of all messages. Content is either a string or a
