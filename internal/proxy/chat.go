@@ -3,11 +3,17 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Bendifallah-Rami/bawaba/internal/auth"
+	"github.com/Bendifallah-Rami/bawaba/internal/catalog"
 )
 
 const (
@@ -16,7 +22,7 @@ const (
 )
 
 // ChatHandler forwards chat requests to modelURL and streams the answer back.
-func ChatHandler(modelURL string) http.Handler {
+func ChatHandler(pool *pgxpool.Pool, modelURL string) http.Handler {
 	// This limits only the wait for the response headers. We do not set
 	// http.Client.Timeout, because it would also cut long answers.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -34,6 +40,35 @@ func ChatHandler(modelURL string) http.Handler {
 			http.Error(w, "cannot read request body", http.StatusBadRequest)
 			return
 		}
+
+		keyID, ok := auth.KeyID(r.Context())
+		if !ok {
+			// Only possible if this route is not behind auth.RequireKey.
+			slog.Error("chat request without an API key ID")
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
+		name, err := modelName(body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		model, err := catalog.FindModel(r.Context(), pool, name)
+		if errors.Is(err, catalog.ErrUnknownModel) {
+			http.Error(w, "unknown model", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			if r.Context().Err() != nil {
+				return // the client left, nobody is waiting for an answer
+			}
+			slog.Error("cannot find model", "error", err)
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		slog.Info("chat request", "key_id", keyID, "model_id", model.ID, "price_id", model.PriceID)
 
 		// r.Context() is cancelled when the client disconnects, which also
 		// cancels this call to the model.
@@ -74,6 +109,21 @@ func ChatHandler(modelURL string) http.Handler {
 			panic(http.ErrAbortHandler)
 		}
 	})
+}
+
+// modelName reads the "model" field of a chat request.
+func modelName(body []byte) (string, error) {
+	// A map matches "model" exactly. A struct would also accept "MODEL", so a
+	// client could send both, use one model and be billed for the other.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return "", errors.New("invalid JSON body")
+	}
+	var name string
+	if err := json.Unmarshal(fields["model"], &name); err != nil || name == "" {
+		return "", errors.New("the model field is missing or invalid")
+	}
+	return name, nil
 }
 
 // stream copies src to w and flushes each chunk as soon as it arrives.

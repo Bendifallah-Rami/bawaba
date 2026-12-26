@@ -3,11 +3,13 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Bendifallah-Rami/bawaba/internal/apikey"
@@ -17,15 +19,22 @@ const lookupTimeout = 5 * time.Second
 
 // A key is valid if it exists, is not revoked or expired, and its tenant is active.
 const validKeyQuery = `
-SELECT EXISTS (
-    SELECT 1
-    FROM api_keys k
-    JOIN tenants t ON t.id = k.tenant_id
-    WHERE k.key_hash = $1
-      AND k.revoked_at IS NULL
-      AND (k.expires_at IS NULL OR k.expires_at > now())
-      AND t.status = 'active'
-)`
+SELECT k.id
+FROM api_keys k
+JOIN tenants t ON t.id = k.tenant_id
+WHERE k.key_hash = $1
+  AND k.revoked_at IS NULL
+  AND (k.expires_at IS NULL OR k.expires_at > now())
+  AND t.status = 'active'`
+
+// contextKey is private, so no other package can read or replace our value.
+type contextKey struct{}
+
+// KeyID returns the ID of the API key that RequireKey accepted.
+func KeyID(ctx context.Context) (int64, bool) {
+	id, ok := ctx.Value(contextKey{}).(int64)
+	return id, ok
+}
 
 // RequireKey calls next only if the request has a valid API key.
 func RequireKey(pool *pgxpool.Pool, next http.Handler) http.Handler {
@@ -36,7 +45,11 @@ func RequireKey(pool *pgxpool.Pool, next http.Handler) http.Handler {
 			return
 		}
 
-		valid, err := isValid(r.Context(), pool, key)
+		id, err := findKey(r.Context(), pool, key)
+		if errors.Is(err, pgx.ErrNoRows) {
+			unauthorized(w)
+			return
+		}
 		if err != nil {
 			if r.Context().Err() != nil {
 				return // the client left, nobody is waiting for an answer
@@ -47,23 +60,23 @@ func RequireKey(pool *pgxpool.Pool, next http.Handler) http.Handler {
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if !valid {
-			unauthorized(w)
-			return
-		}
 
-		next.ServeHTTP(w, r)
+		// The new context is a child of the request's, so it is still
+		// cancelled when the client leaves.
+		ctx := context.WithValue(r.Context(), contextKey{}, id)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-func isValid(ctx context.Context, pool *pgxpool.Pool, key string) (bool, error) {
+// findKey returns the ID of a valid key, or pgx.ErrNoRows.
+func findKey(ctx context.Context, pool *pgxpool.Pool, key string) (int64, error) {
 	// This timeout covers only the lookup, not the answer that follows.
 	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
 
-	var valid bool
-	err := pool.QueryRow(ctx, validKeyQuery, apikey.Hash(key)).Scan(&valid)
-	return valid, err
+	var id int64
+	err := pool.QueryRow(ctx, validKeyQuery, apikey.Hash(key)).Scan(&id)
+	return id, err
 }
 
 // bearerToken reads the key from "Authorization: Bearer <key>".

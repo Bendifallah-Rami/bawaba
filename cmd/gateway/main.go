@@ -56,7 +56,7 @@ func run() error {
 		}
 		w.Write([]byte("ok\n"))
 	})
-	mux.Handle("POST /v1/chat/completions", auth.RequireKey(pool, proxy.ChatHandler(modelURL)))
+	mux.Handle("POST /v1/chat/completions", auth.RequireKey(pool, proxy.ChatHandler(pool, modelURL)))
 
 	server := &http.Server{
 		Addr:              ":8080",
