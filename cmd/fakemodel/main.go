@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -50,16 +51,19 @@ func countUsage(req chatRequest) usage {
 }
 
 func main() {
+	addr := flag.String("addr", ":9090", "address to listen on")
+	flag.Parse()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", handleChat)
 
 	server := &http.Server{
-		Addr:              ":9090",
+		Addr:              *addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	slog.Info("fake model listening", "url", "http://localhost:9090")
+	slog.Info("fake model listening", "addr", *addr)
 	if err := server.ListenAndServe(); err != nil {
 		slog.Error("fake model stopped", "error", err)
 		os.Exit(1)

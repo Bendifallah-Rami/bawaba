@@ -102,13 +102,16 @@ if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then
 end
 `)
 
-// The highest possible cost of the request and the tenant's limit, both in
+// The highest possible cost among the candidates and the tenant's limit, both in
 // nano-dollars. PostgreSQL calculates them, because NUMERIC is exact.
 const limitQuery = `
-SELECT ceil(($3::int * p.input_usd_per_million + $4::int * p.output_usd_per_million) * 1000)::bigint,
+SELECT ceil(max(c.input * p.input_usd_per_million + c.output * p.output_usd_per_million) * 1000)::bigint,
        (b.monthly_limit_usd * 1000000000)::bigint
-FROM budgets b, model_prices p
-WHERE b.tenant_id = $1 AND p.id = $2`
+FROM budgets b,
+     unnest($2::bigint[], $3::int[], $4::int[]) AS c (price_id, input, output)
+     JOIN model_prices p ON p.id = c.price_id
+WHERE b.tenant_id = $1
+GROUP BY b.monthly_limit_usd`
 
 const spentQuery = `
 SELECT COALESCE(ceil(sum(u.cost_usd) * 1000000000), 0)::bigint
@@ -116,23 +119,29 @@ FROM usage_events u
 JOIN api_keys k ON k.id = u.api_key_id
 WHERE k.tenant_id = $1 AND u.created_at >= $2`
 
-// Request is what Reserve needs to know about a request.
-type Request struct {
-	ID        string
-	TenantID  int64
+// Candidate is a model that may answer the request.
+type Candidate struct {
 	PriceID   int64
 	MaxInput  int // tokens
 	MaxOutput int // tokens
 }
 
-// Reserve blocks the highest possible cost of a request. It returns
-// ErrExceeded if there is not enough money left.
-func (b *Budgets) Reserve(ctx context.Context, req Request) (Reservation, error) {
+// Reserve blocks the highest possible cost of a request. We do not know yet which
+// candidate will answer, so the most expensive one counts. It returns
+func (b *Budgets) Reserve(ctx context.Context, requestID string, tenantID int64, candidates []Candidate) (Reservation, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	var prices []int64
+	var inputs, outputs []int
+	for _, c := range candidates {
+		prices = append(prices, c.PriceID)
+		inputs = append(inputs, c.MaxInput)
+		outputs = append(outputs, c.MaxOutput)
+	}
+
 	var amount, limit int64
-	err := b.pool.QueryRow(ctx, limitQuery, req.TenantID, req.PriceID, req.MaxInput, req.MaxOutput).Scan(&amount, &limit)
+	err := b.pool.QueryRow(ctx, limitQuery, tenantID, prices, inputs, outputs).Scan(&amount, &limit)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Reservation{}, nil // no budget row = no limit
 	}
@@ -141,10 +150,10 @@ func (b *Budgets) Reserve(ctx context.Context, req Request) (Reservation, error)
 	}
 
 	now := time.Now().UTC()
-	counter := fmt.Sprintf("budget:%d:%s", req.TenantID, now.Format("2006-01"))
+	counter := fmt.Sprintf("budget:%d:%s", tenantID, now.Format("2006-01"))
 	res := Reservation{
 		keys:   []string{counter, counter + ":open"},
-		id:     fmt.Sprintf("%s:%d", req.ID, amount),
+		id:     fmt.Sprintf("%s:%d", requestID, amount),
 		Amount: amount,
 	}
 	reserve := func() (int, error) {
@@ -156,7 +165,7 @@ func (b *Budgets) Reserve(ctx context.Context, req Request) (Reservation, error)
 	if err == nil && result == -1 {
 		// First request of the month, or Redis lost its data.
 		monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-		if err := b.createCounter(ctx, res.keys, req.TenantID, monthStart); err != nil {
+		if err := b.createCounter(ctx, res.keys, tenantID, monthStart); err != nil {
 			return Reservation{}, err
 		}
 		result, err = reserve()

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 )
 
 const maxAnswers = 128 // same as OpenAI
@@ -15,7 +16,7 @@ type chatRequest struct {
 	inputText  string // used only to estimate tokens
 	maxOutput  int    // limit chosen by the client, 0 = none
 	answers    int    // number of answers asked for ("n")
-	body       []byte // what we send to the model
+	fields     map[string]json.RawMessage
 }
 
 // parseRequest reads the client's body. For a stream, it also asks the model
@@ -80,14 +81,25 @@ func parseRequest(body []byte) (chatRequest, error) {
 		fields["stream_options"] = raw
 	}
 
-	req.body, err = json.Marshal(fields)
-	return req, err
+	req.fields = fields
+	return req, nil
 }
 
-// maxTokens returns the most tokens this request can use.
-func (r chatRequest) maxTokens(contextSize int) (input, output int) {
+// bodyFor returns what we send to the model with this name.
+func (r chatRequest) bodyFor(model string) ([]byte, error) {
+	name, err := json.Marshal(model)
+	if err != nil {
+		return nil, err
+	}
+	fields := maps.Clone(r.fields)
+	fields["model"] = name
+	return json.Marshal(fields)
+}
+
+// maxTokens returns the most tokens a model can use for this body.
+func (r chatRequest) maxTokens(body []byte, contextSize int) (input, output int) {
 	// A token is at least one byte, so text never has more tokens than bytes.
-	input = min(len(r.body), contextSize)
+	input = min(len(body), contextSize)
 
 	output = contextSize
 	if r.maxOutput > 0 {
