@@ -17,6 +17,7 @@ import (
 	"github.com/Bendifallah-Rami/bawaba/internal/auth"
 	"github.com/Bendifallah-Rami/bawaba/internal/breaker"
 	"github.com/Bendifallah-Rami/bawaba/internal/budget"
+	"github.com/Bendifallah-Rami/bawaba/internal/cache"
 	"github.com/Bendifallah-Rami/bawaba/internal/catalog"
 	"github.com/Bendifallah-Rami/bawaba/internal/provider"
 	"github.com/Bendifallah-Rami/bawaba/internal/usage"
@@ -28,16 +29,34 @@ const maxBodyBytes = 1 << 20 // 1 MB
 var errClientGone = errors.New("client is gone")
 
 type chatHandler struct {
-	pool      *pgxpool.Pool
-	budgets   *budget.Budgets
-	providers map[string]provider.Provider
-	breakers  breaker.Group
+	Options
+	breakers breaker.Group
+	flights  cache.Flights
+}
+
+// Options is what the chat handler needs.
+type Options struct {
+	Pool      *pgxpool.Pool
+	Budgets   *budget.Budgets
+	Usage     *usage.Queue
+	Cache     *cache.Cache
+	Providers map[string]provider.Provider // by models.provider
 }
 
 // ChatHandler sends each chat request to a provider of its model, streams the
-// answer back and saves what it used. The key of providers is models.provider.
-func ChatHandler(pool *pgxpool.Pool, budgets *budget.Budgets, providers map[string]provider.Provider) http.Handler {
-	return &chatHandler{pool: pool, budgets: budgets, providers: providers}
+// answer back and saves what it used.
+func ChatHandler(o Options) http.Handler {
+	return &chatHandler{Options: o}
+}
+
+// job is a valid request, ready to be answered.
+type job struct {
+	id         uuid.UUID
+	start      time.Time
+	key        auth.Key
+	req        chatRequest
+	targets    []target
+	candidates []budget.Candidate
 }
 
 func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +87,7 @@ func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	models, err := catalog.FindModels(r.Context(), h.pool, req.model)
+	models, err := catalog.FindModels(r.Context(), h.Pool, req.model)
 	if errors.Is(err, catalog.ErrUnknownModel) {
 		http.Error(w, "unknown model", http.StatusNotFound)
 		return
@@ -85,7 +104,7 @@ func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var targets []target
 	var candidates []budget.Candidate
 	for _, model := range models {
-		p, ok := h.providers[model.Provider]
+		p, ok := h.Providers[model.Provider]
 		if !ok {
 			slog.Error("model has no configured provider", "model", model.Name, "provider", model.Provider)
 			continue
@@ -105,55 +124,115 @@ func (h *chatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	requestID := uuid.New()
-	w.Header().Set("X-Request-Id", requestID.String())
+	id := uuid.New()
+	w.Header().Set("X-Request-Id", id.String())
+	j := job{id: id, start: start, key: key, req: req, targets: targets, candidates: candidates}
 
-	reservation, err := h.budgets.Reserve(r.Context(), requestID.String(), key.TenantID, candidates)
+	if req.cacheable() {
+		h.answerOnce(w, r, j)
+	} else {
+		h.answer(w, r, j)
+	}
+}
+
+// answerOnce asks the model only if nobody has the answer yet: not the cache,
+// and not an identical request that is running right now.
+func (h *chatHandler) answerOnce(w http.ResponseWriter, r *http.Request, j job) {
+	identity, err := j.req.identity()
+	if err != nil {
+		slog.Error("cannot use cache", "error", err)
+		h.answer(w, r, j)
+		return
+	}
+	key := cache.Key(j.key.TenantID, identity)
+
+	flight, leader := h.flights.Join(key)
+	if !leader {
+		select {
+		case <-flight.Done:
+		case <-r.Context().Done():
+			return
+		}
+		if flight.Answer != nil {
+			sendCached(w, j, flight.Answer)
+		} else {
+			h.answer(w, r, j) // the leader failed or left, so we do not wait again
+		}
+		return
+	}
+
+	var answer *cache.Answer
+	defer func() { h.flights.Finish(key, answer) }()
+
+	answer, err = h.Cache.Get(r.Context(), key)
+	if err != nil {
+		slog.Error("cannot read cache", "error", err) // continue without it
+	}
+	if answer != nil {
+		sendCached(w, j, answer)
+		return
+	}
+	answer = h.answer(w, r, j)
+	if answer != nil {
+		if err := h.Cache.Set(r.Context(), key, answer); err != nil {
+			slog.Error("cannot write cache", "error", err)
+		}
+	}
+}
+
+// sendCached costs nothing, so it needs no budget and saves no usage.
+func sendCached(w http.ResponseWriter, j job, a *cache.Answer) {
+	w.Header().Set("Content-Type", a.ContentType)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Bawaba-Cache", "hit")
+	w.Write(a.Body)
+	slog.Info("answered from cache", "request_id", j.id, "key_id", j.key.ID, "requested", j.req.model,
+		"latency_ms", time.Since(j.start).Milliseconds())
+}
+
+// answer reserves the budget, asks the models and records the usage. It returns
+// the answer if it can be cached, or nil.
+func (h *chatHandler) answer(w http.ResponseWriter, r *http.Request, j job) *cache.Answer {
+	reservation, err := h.Budgets.Reserve(r.Context(), j.id.String(), j.key.TenantID, j.candidates)
 	if errors.Is(err, budget.ErrExceeded) {
 		http.Error(w, "not enough budget left for the maximum cost of this request", http.StatusPaymentRequired)
-		return
+		return nil
 	}
 	if err != nil {
 		if r.Context().Err() != nil {
-			return // the client left, nobody is waiting for an answer
+			return nil // the client left, nobody is waiting for an answer
 		}
 		// We cannot check the budget, so we refuse: this protects money.
 		slog.Error("cannot check budget", "error", err)
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-		return
+		return nil
 	}
 
-	res := h.forward(w, r, targets, req)
+	res := h.forward(w, r, j.targets, j.req)
 
 	event := usage.Event{
-		RequestID:    requestID,
-		KeyID:        key.ID,
+		RequestID:    j.id,
+		KeyID:        j.key.ID,
 		ModelID:      res.model.ID,
 		PriceID:      res.model.PriceID,
 		InputTokens:  res.counts.Input,
 		OutputTokens: res.counts.Output,
-		Latency:      time.Since(start),
+		Latency:      time.Since(j.start),
 		Status:       res.status,
+		FinishedAt:   time.Now(),
+		Reservation:  reservation,
 	}
-	log := slog.With("request_id", requestID, "key_id", key.ID, "requested", req.model, "model", res.model.Name, "status", res.status,
-		"input_tokens", res.counts.Input, "output_tokens", res.counts.Output, "estimated", res.estimated,
-		"latency_ms", event.Latency.Milliseconds())
-
-	cost, err := usage.Save(r.Context(), h.pool, event)
-	if err != nil {
-		// The real cost is unknown, so the reservation stays until it expires.
-		log.Error("cannot save usage", "error", err)
-	} else if err := h.budgets.Settle(r.Context(), reservation, cost); err != nil {
-		log.Error("cannot settle budget", "cost_nano_usd", cost, "error", err)
-	} else {
-		log.Info("usage saved", "reserved_nano_usd", reservation.Amount, "cost_nano_usd", cost)
-	}
+	slog.Info("request finished", "request_id", j.id, "key_id", j.key.ID, "requested", j.req.model,
+		"model", res.model.Name, "status", res.status, "input_tokens", res.counts.Input,
+		"output_tokens", res.counts.Output, "estimated", res.estimated, "latency_ms", event.Latency.Milliseconds())
+	h.Usage.Add(event)
 
 	if res.cutConnection {
 		// The 200 status is already sent, so the only way to signal the
 		// failure is to cut the connection. Go's server handles this panic.
 		panic(http.ErrAbortHandler)
 	}
+	return res.answer
 }
 
 // result says how the request ended.
@@ -163,6 +242,7 @@ type result struct {
 	counts        tokenCounts
 	estimated     bool
 	cutConnection bool
+	answer        *cache.Answer // nil if it cannot be cached
 }
 
 // forward tries the targets in order and sends the first good answer to the
@@ -235,6 +315,11 @@ func send(w http.ResponseWriter, r *http.Request, rep *reply, req chatRequest) r
 		return result{status: status, counts: counts, estimated: estimated}
 	}
 
+	var rec *recorder
+	if req.cacheable() {
+		rec = &recorder{}
+	}
+
 	w.Header().Set("Content-Type", rep.contentType)
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(rep.status)
@@ -246,13 +331,20 @@ func send(w http.ResponseWriter, r *http.Request, rep *reply, req chatRequest) r
 			return result{status: usage.Failed}
 		}
 		m.observe(rep.answer)
-		return finish(usage.Completed)
+		rec.add(rep.answer)
+		res := finish(usage.Completed)
+		res.answer = rec.result(rep.contentType)
+		return res
 	}
 
-	err := stream(w, rep.stream, &m, !req.wantsUsage)
+	err := stream(w, rep.stream, &m, rec, !req.wantsUsage)
 	switch {
 	case err == nil || m.done: // many clients leave as soon as they see [DONE]
-		return finish(usage.Completed)
+		res := finish(usage.Completed)
+		if m.done {
+			res.answer = rec.result(rep.contentType)
+		}
+		return res
 	case errors.Is(err, errClientGone) || r.Context().Err() != nil:
 		return finish(usage.Cancelled)
 	default:
@@ -265,7 +357,7 @@ func send(w http.ResponseWriter, r *http.Request, rep *reply, req chatRequest) r
 
 // stream copies SSE events from reader to w and flushes each one as it arrives.
 // With hideCounts, it drops the token counts that the client did not ask for.
-func stream(w http.ResponseWriter, reader *bufio.Reader, m *meter, hideCounts bool) error {
+func stream(w http.ResponseWriter, reader *bufio.Reader, m *meter, rec *recorder, hideCounts bool) error {
 	rc := http.NewResponseController(w)
 	var event []byte
 
@@ -280,6 +372,7 @@ func stream(w http.ResponseWriter, reader *bufio.Reader, m *meter, hideCounts bo
 		if len(bytes.TrimSpace(line)) == 0 || readErr == io.EOF {
 			countsOnly := m.observeEvent(event)
 			if len(event) > 0 && !(countsOnly && hideCounts) {
+				rec.add(event)
 				if _, err := w.Write(event); err != nil {
 					return fmt.Errorf("%w: %w", errClientGone, err)
 				}
