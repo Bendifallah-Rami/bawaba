@@ -16,6 +16,9 @@ func ConnectRedis(ctx context.Context, url string) (*redis.Client, error) {
 		// The original error can contain the URL, and so the password.
 		return nil, errors.New("REDIS_URL is not a valid Redis URL")
 	}
+	// By default the client ignores the deadline of ctx while it waits for an
+	// answer, so a Redis that hangs would block every request for seconds.
+	options.ContextTimeoutEnabled = true
 	client := redis.NewClient(options)
 
 	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
