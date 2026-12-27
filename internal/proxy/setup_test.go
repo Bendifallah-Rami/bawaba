@@ -1,15 +1,12 @@
 package proxy
 
 import (
-	"context"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +15,6 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/joho/godotenv"
 
 	"github.com/Bendifallah-Rami/bawaba/internal/apikey"
 	"github.com/Bendifallah-Rami/bawaba/internal/auth"
@@ -27,6 +23,7 @@ import (
 	"github.com/Bendifallah-Rami/bawaba/internal/database"
 	"github.com/Bendifallah-Rami/bawaba/internal/provider"
 	"github.com/Bendifallah-Rami/bawaba/internal/ratelimit"
+	"github.com/Bendifallah-Rami/bawaba/internal/testdb"
 	"github.com/Bendifallah-Rami/bawaba/internal/usage"
 )
 
@@ -56,7 +53,7 @@ const (
 
 func newGateway(t *testing.T, budgetUSD string) *gateway {
 	t.Helper()
-	g := &gateway{t: t, pool: testDatabase(t), redis: miniredis.RunT(t)}
+	g := &gateway{t: t, pool: testdb.New(t), redis: miniredis.RunT(t)}
 	g.network = newNetwork(t, g.redis.Addr())
 	g.main, g.backup = newFakeModel(t), newFakeModel(t)
 
@@ -87,54 +84,6 @@ func newGateway(t *testing.T, budgetUSD string) *gateway {
 	t.Cleanup(server.Close)
 	g.url = server.URL
 	return g
-}
-
-// testDatabase creates a schema with our tables and removes it after the test.
-func testDatabase(t *testing.T) *pgxpool.Pool {
-	t.Helper()
-	url := os.Getenv("DATABASE_URL")
-	if url == "" {
-		env, _ := godotenv.Read("../../.env")
-		url = env["DATABASE_URL"]
-	}
-	if url == "" {
-		t.Skip("DATABASE_URL is not set")
-	}
-	config, err := pgxpool.ParseConfig(url)
-	if err != nil {
-		t.Fatal("DATABASE_URL is not valid") // the error could show the password
-	}
-	schema := fmt.Sprintf("bawaba_test_%d", rand.Uint64())
-	config.MaxConns = 4 // tests run in parallel, and PostgreSQL accepts 100 connections
-	config.ConnConfig.RuntimeParams["search_path"] = schema
-	pool, err := pgxpool.NewWithConfig(t.Context(), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
-			t.Error("cannot remove test schema:", err)
-		}
-		pool.Close()
-	})
-
-	files, err := filepath.Glob("../../migrations/*.sql")
-	if err != nil || len(files) == 0 {
-		t.Fatal("no migrations found", err)
-	}
-	script := "CREATE SCHEMA " + schema + ";"
-	for _, file := range append(files, "../../seeds/dev.sql") {
-		sql, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		up, _, _ := strings.Cut(string(sql), "-- +goose Down")
-		script += up
-	}
-	if _, err := pool.Exec(t.Context(), script); err != nil {
-		t.Fatal(err)
-	}
-	return pool
 }
 
 func (g *gateway) exec(sql string, args ...any) {

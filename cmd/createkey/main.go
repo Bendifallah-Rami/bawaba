@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/joho/godotenv"
 
 	"github.com/Bendifallah-Rami/bawaba/internal/apikey"
@@ -55,14 +54,7 @@ func run() error {
 	}
 	defer pool.Close()
 
-	key := apikey.New()
-	var created bool
-
-	// One transaction: if saving the key fails, a new tenant is not kept either.
-	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		created, err = saveKey(ctx, tx, tenant, apikey.Hash(key), *limit)
-		return err
-	})
+	key, created, err := apikey.Create(ctx, pool, tenant, *limit)
 	if err != nil {
 		return err
 	}
@@ -74,32 +66,4 @@ func run() error {
 	fmt.Printf("API key for %q:\n\n  %s\n\n", tenant, key)
 	fmt.Println("Copy it now: only its hash is stored, so it cannot be shown again.")
 	return nil
-}
-
-// saveKey stores the key hash, creating the tenant first if needed.
-// It reports whether the tenant is new.
-func saveKey(ctx context.Context, tx pgx.Tx, tenant string, hash []byte, limit int) (created bool, err error) {
-	tag, err := tx.Exec(ctx,
-		`INSERT INTO tenants (name) VALUES ($1) ON CONFLICT (name) DO NOTHING`, tenant)
-	if err != nil {
-		return false, fmt.Errorf("cannot create tenant: %w", err)
-	}
-
-	var id int64
-	var status string
-	err = tx.QueryRow(ctx, `SELECT id, status FROM tenants WHERE name = $1`, tenant).Scan(&id, &status)
-	if err != nil {
-		return false, fmt.Errorf("cannot read tenant: %w", err)
-	}
-	if status != "active" {
-		return false, fmt.Errorf("tenant %q is %s", tenant, status)
-	}
-
-	_, err = tx.Exec(ctx,
-		`INSERT INTO api_keys (tenant_id, key_hash, rate_limit_per_minute) VALUES ($1, $2, NULLIF($3::int, 0))`,
-		id, hash, limit)
-	if err != nil {
-		return false, fmt.Errorf("cannot save key: %w", err)
-	}
-	return tag.RowsAffected() == 1, nil
 }

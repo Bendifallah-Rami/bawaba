@@ -76,6 +76,13 @@ jobs:
             -c "SELECT count(*) FROM usage_events WHERE status = 'completed' AND cost_usd > 0")
           test "$rows" = 2
 
+      - name: The dashboard needs its token
+        run: |
+          page=http://localhost:8080/admin
+          test "$(curl -s -o /dev/null -w '%{http_code}' $page/)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' $page/api/usage)" = 401
+          curl -s --fail -H "Authorization: Bearer local-only-admin-token" $page/api/usage | grep -q '"name":"demo"'
+
       - name: No money is spent when Redis is stopped
         run: |
           docker compose stop redis

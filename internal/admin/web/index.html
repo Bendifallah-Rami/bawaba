@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bawaba</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" type="module"></script>
+</head>
+<body>
+  <header>
+    <img src="icon.svg" alt="" width="28" height="28">
+    <h1>Bawaba</h1>
+    <div id="controls" hidden>
+      <label>Month <select id="month"></select></label>
+      <button id="refresh">Refresh</button>
+      <button id="sign-out">Sign out</button>
+    </div>
+  </header>
+
+  <form id="login" hidden>
+    <h2>Sign in</h2>
+    <label for="token">Admin token</label>
+    <input id="token" type="password" autocomplete="current-password" required>
+    <p class="hint">The value of <code>ADMIN_TOKEN</code> on the gateway.</p>
+    <p class="error" role="alert"></p>
+    <button class="primary">Sign in</button>
+  </form>
+
+  <main id="main" hidden>
+    <p id="problem" class="error" role="alert"></p>
+    <dl id="tiles"></dl>
+
+    <section class="card">
+      <div class="title">
+        <h2>Cost per day</h2>
+        <button id="chart-mode" aria-pressed="false">Show as table</button>
+      </div>
+      <div id="chart"></div>
+    </section>
+
+    <section class="card">
+      <h2>Tenants</h2>
+      <div id="tenants" class="scroll"></div>
+    </section>
+
+    <section class="card">
+      <h2>Models</h2>
+      <div id="models" class="scroll"></div>
+    </section>
+
+    <section class="card">
+      <div class="title">
+        <h2>API keys</h2>
+        <button id="new-key">Create a key</button>
+      </div>
+      <div id="keys" class="scroll"></div>
+    </section>
+
+    <section class="card">
+      <h2>Latest requests</h2>
+      <div id="recent" class="scroll"></div>
+    </section>
+    <p class="hint">Days and months are in UTC, like the budgets. Answers from the cache cost nothing and are not listed.</p>
+  </main>
+
+  <dialog id="dialog"></dialog>
+  <div id="tooltip" hidden></div>
+</body>
+</html>

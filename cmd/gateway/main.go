@@ -12,6 +12,7 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"github.com/Bendifallah-Rami/bawaba/internal/admin"
 	"github.com/Bendifallah-Rami/bawaba/internal/auth"
 	"github.com/Bendifallah-Rami/bawaba/internal/budget"
 	"github.com/Bendifallah-Rami/bawaba/internal/cache"
@@ -97,6 +98,16 @@ func run() error {
 	})
 	mux.Handle("POST /v1/chat/completions", metrics.Count(auth.RequireKey(pool, ratelimit.Limit(redisClient, chat))))
 	metrics.WatchQueue(queue.Len)
+
+	// Without ADMIN_TOKEN, the admin pages do not exist.
+	if token := os.Getenv("ADMIN_TOKEN"); token != "" {
+		pages, err := admin.Handler(pool, token)
+		if err != nil {
+			return err
+		}
+		mux.Handle("/admin/", pages)
+		slog.Info("dashboard is enabled", "url", "http://localhost:8080/admin/")
+	}
 
 	// Only programs on this machine can reach this address.
 	internal := &http.Server{Addr: "127.0.0.1:6060", Handler: metrics.Handler(), ReadHeaderTimeout: 5 * time.Second}
