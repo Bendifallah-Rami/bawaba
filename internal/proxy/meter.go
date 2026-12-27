@@ -10,6 +10,14 @@ import (
 type tokenCounts struct {
 	Input  int `json:"prompt_tokens"`
 	Output int `json:"completion_tokens"`
+	Total  int `json:"total_tokens"`
+}
+
+// billed returns the counts we pay for. OpenAI includes the hidden "thinking"
+// tokens in completion_tokens, but Gemini shows them only in the total.
+func (c tokenCounts) billed() tokenCounts {
+	c.Output = max(c.Output, c.Total-c.Input)
+	return c
 }
 
 // answerPart is a full answer, or one chunk of a stream.
@@ -64,7 +72,7 @@ func (m *meter) observeEvent(event []byte) (countsOnly bool) {
 // result returns the model's counts, or an estimate if they never arrived.
 func (m *meter) result(inputText string) (counts tokenCounts, estimated bool) {
 	if m.counts != nil {
-		return *m.counts, false
+		return m.counts.billed(), false
 	}
 	return tokenCounts{
 		Input:  estimateTokens(utf8.RuneCountInString(inputText)),
