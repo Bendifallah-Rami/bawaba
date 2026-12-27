@@ -1,0 +1,78 @@
+# Everything needed to try Bawaba: docker compose up --build
+# The password is only for this local setup. PostgreSQL and Redis are not
+# reachable from outside.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: bawaba
+      POSTGRES_PASSWORD: local-only
+      POSTGRES_DB: bawaba
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bawaba"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:8-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  # Creates the tables, then stops.
+  migrate:
+    build: .
+    command: ["goose", "up"]
+    environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: postgres://bawaba:local-only@postgres:5432/bawaba?sslmode=disable
+      GOOSE_MIGRATION_DIR: /migrations
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Adds the fake models and their prices, then stops.
+  seed:
+    image: postgres:17-alpine
+    command: ["psql", "-h", "postgres", "-U", "bawaba", "-v", "ON_ERROR_STOP=1", "-f", "/seeds/dev.sql"]
+    environment:
+      PGPASSWORD: local-only
+    volumes:
+      - ./seeds:/seeds:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  fakemodel:
+    build: .
+    command: ["fakemodel", "-addr", ":9090"]
+
+  fakemodel-backup:
+    build: .
+    command: ["fakemodel", "-addr", ":9090"]
+
+  gateway:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      DATABASE_URL: postgres://bawaba:local-only@postgres:5432/bawaba?sslmode=disable
+      REDIS_URL: redis://redis:6379
+      MODEL_URL: http://fakemodel:9090/v1/chat/completions
+      BACKUP_MODEL_URL: http://fakemodel-backup:9090/v1/chat/completions
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 2s
+      retries: 30
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres-data:

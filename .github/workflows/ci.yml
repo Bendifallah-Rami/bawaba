@@ -1,0 +1,86 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 2s --health-retries 30
+    env:
+      DATABASE_URL: postgres://postgres:ci-only@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Format
+        run: |
+          files=$(gofmt -l .)
+          echo "$files"
+          test -z "$files"
+      - name: Dependencies are tidy
+        run: go mod tidy -diff
+      - name: Vet
+        run: go vet ./...
+      - name: Tests with the race detector
+        run: go test -race ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start everything
+        run: |
+          docker compose up --build --detach
+          curl --silent --fail --retry 30 --retry-delay 1 --retry-all-errors http://localhost:8080/health
+
+      - name: Create a key and a small budget
+        run: |
+          key=$(docker compose exec -T gateway createkey -tenant demo | grep -oE 'bwb_[A-Za-z0-9_-]+')
+          echo "::add-mask::$key"
+          echo "KEY=$key" >> "$GITHUB_ENV"
+          docker compose exec -T postgres psql -U bawaba -v ON_ERROR_STOP=1 \
+            -c "INSERT INTO budgets (tenant_id, monthly_limit_usd) SELECT id, 1 FROM tenants WHERE name = 'demo'"
+
+      - name: Requests without a key are refused
+        run: test "$(bash docs/ask.sh smart no-key | tail -1)" = "HTTP 401"
+
+      - name: The first model answers
+        run: |
+          answer=$(bash docs/ask.sh smart "$KEY")
+          echo "$answer"
+          grep -q '^\[fake\] .*this\. $' <<< "$answer"
+
+      - name: The backup answers when the first model is stopped
+        run: |
+          docker compose stop fakemodel
+          answer=$(bash docs/ask.sh smart "$KEY")
+          echo "$answer"
+          grep -q '^\[fake-backup\] .*this\. $' <<< "$answer"
+
+      - name: Both answers are saved with their cost
+        run: |
+          sleep 1
+          rows=$(docker compose exec -T postgres psql -U bawaba -qAt \
+            -c "SELECT count(*) FROM usage_events WHERE status = 'completed' AND cost_usd > 0")
+          test "$rows" = 2
+
+      - name: No money is spent when Redis is stopped
+        run: |
+          docker compose stop redis
+          test "$(bash docs/ask.sh smart "$KEY" | tail -1)" = "HTTP 503"
+
+      - name: Logs
+        if: failure()
+        run: docker compose logs --no-color
