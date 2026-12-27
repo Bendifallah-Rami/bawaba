@@ -157,7 +157,7 @@ They need PostgreSQL (`DATABASE_URL`) and use a temporary schema. CI also runs t
 - If the gateway is stopped while Redis is down, the last costs are in PostgreSQL and in the log, but the budget counter in Redis can be too low.
 - The maximum cost is estimated from the text, so it is not reliable for requests with images.
 - If a client leaves early, the tokens are estimated (4 characters per token), because the model never sends its count.
-- Tested with fake models only. The Gemini connection exists but has not been used with a real key yet.
+- The automatic tests use fake models. Gemini 3.1 Flash-Lite was tested by hand with a few short requests, including one with hidden "thinking" tokens.
 
 ## Code
 
