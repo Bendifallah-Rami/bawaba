@@ -48,6 +48,11 @@ type Reservation struct {
 	Amount int64    // nano-dollars
 }
 
+// Empty reports whether nothing was reserved.
+func (r Reservation) Empty() bool {
+	return r.id == ""
+}
+
 // reserveScript checks the budget and blocks the money in one step, so parallel
 // requests cannot all see the same money. Returns 1 = reserved, 0 = not enough
 // money, -1 = the counter does not exist yet.
@@ -80,17 +85,22 @@ return 1
 `)
 
 // settleScript replaces the reserved amount with the real cost.
+//
+// If the reservation is gone on the first try, its money was given back, so the
+// full cost is added. On a later try, either the first try worked and only its
+// answer was lost, or the counter was rebuilt from PostgreSQL. In both cases
+// the cost is already counted.
 var settleScript = redis.NewScript(`
 local counter, open = KEYS[1], KEYS[2]
-local id, difference, cost = ARGV[1], ARGV[2], ARGV[3]
+local id, difference, cost, again = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
 
 if redis.call('EXISTS', counter) == 0 then
     return -- it will be rebuilt from PostgreSQL, which already has this cost
 end
 if redis.call('ZREM', open, id) == 1 then
     redis.call('INCRBY', counter, difference)
-else
-    redis.call('INCRBY', counter, cost) -- expired: the money was already given back
+elseif again == '0' then
+    redis.call('INCRBY', counter, cost)
 end
 `)
 
@@ -128,6 +138,7 @@ type Candidate struct {
 
 // Reserve blocks the highest possible cost of a request. We do not know yet which
 // candidate will answer, so the most expensive one counts. It returns
+// ErrExceeded if the budget left is too small.
 func (b *Budgets) Reserve(ctx context.Context, requestID string, tenantID int64, candidates []Candidate) (Reservation, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -199,15 +210,16 @@ func (b *Budgets) createCounter(ctx context.Context, keys []string, tenantID int
 }
 
 // Settle replaces a reservation with the real cost in nano-dollars. Call it
-// after the usage is saved. It works even if ctx is already cancelled.
-func (b *Budgets) Settle(ctx context.Context, res Reservation, cost int64) error {
-	if res.id == "" {
+// after the usage is saved. It works even if ctx is already cancelled. If it
+// fails, call it later with again = true.
+func (b *Budgets) Settle(ctx context.Context, res Reservation, cost int64, again bool) error {
+	if res.Empty() {
 		return nil // no budget limit, so nothing was reserved
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 
-	err := settleScript.Run(ctx, b.redis, res.keys, res.id, cost-res.Amount, cost).Err()
+	err := settleScript.Run(ctx, b.redis, res.keys, res.id, cost-res.Amount, cost, again).Err()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("cannot settle budget: %w", err)
 	}

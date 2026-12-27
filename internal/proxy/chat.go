@@ -26,8 +26,15 @@ import (
 
 const maxBodyBytes = 1 << 20 // 1 MB
 
-// errClientGone means we could not write to the client.
-var errClientGone = errors.New("client is gone")
+var (
+	// errClientGone means we could not write to the client.
+	errClientGone = errors.New("client is gone")
+	// errIncomplete means the model closed the stream too early.
+	errIncomplete = errors.New("stream ended without [DONE]")
+)
+
+// errorEvent tells the client that its answer is not complete.
+const errorEvent = `data: {"error":{"message":"the model stopped before the end of its answer","type":"model_error"}}` + "\n\n"
 
 type chatHandler struct {
 	Options
@@ -237,8 +244,8 @@ func (h *chatHandler) answer(w http.ResponseWriter, r *http.Request, j job) *cac
 	metrics.Tokens.WithLabelValues(res.model.Name, "output").Add(float64(res.counts.Output))
 
 	if res.cutConnection {
-		// The 200 status is already sent, so the only way to signal the
-		// failure is to cut the connection. Go's server handles this panic.
+		// The client got an error event, but some clients ignore those. A cut
+		// connection cannot be ignored. Go's server handles this panic.
 		panic(http.ErrAbortHandler)
 	}
 	return res.answer
@@ -362,6 +369,9 @@ func send(w http.ResponseWriter, r *http.Request, rep *reply, req chatRequest) r
 		return finish(usage.Cancelled)
 	default:
 		slog.Error("stream interrupted", "error", err)
+		// The 200 status is already sent, so we say it inside the stream.
+		io.WriteString(w, errorEvent)
+		http.NewResponseController(w).Flush()
 		res := finish(usage.Failed)
 		res.cutConnection = true
 		return res
@@ -384,6 +394,9 @@ func stream(w http.ResponseWriter, reader *bufio.Reader, m *meter, rec *recorder
 		// An empty line ends an event.
 		if len(bytes.TrimSpace(line)) == 0 || readErr == io.EOF {
 			countsOnly := m.observeEvent(event)
+			if readErr == io.EOF && !m.done {
+				return errIncomplete // the last event may be cut, so we do not send it
+			}
 			if len(event) > 0 && !(countsOnly && hideCounts) {
 				rec.add(event)
 				if _, err := w.Write(event); err != nil {

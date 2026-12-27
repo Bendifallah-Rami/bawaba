@@ -15,12 +15,14 @@ import (
 	"github.com/Bendifallah-Rami/bawaba/internal/provider"
 )
 
-const (
+// Variables and not constants, only so that tests can shorten them.
+var (
 	firstByteTimeout = 30 * time.Second // a stream must start before this
 	idleTimeout      = 60 * time.Second // longest silence in the middle of a stream
 	answerTimeout    = 2 * time.Minute  // a full answer, without streaming
-	retryPause       = 200 * time.Millisecond
 )
+
+const retryPause = 200 * time.Millisecond
 
 var errTooSlow = errors.New("model is too slow")
 
