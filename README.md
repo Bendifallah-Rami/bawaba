@@ -25,6 +25,7 @@ flowchart LR
 - **Usage and cost.** Every answered request is saved with its tokens and cost, also when the client leaves early.
 - **Cache per tenant.** Identical requests with `temperature: 0` are paid once, even if they arrive at the same moment.
 - **Rate limits** per API key, and keys stored only as a hash.
+- **Admin API and dashboard** for usage, budgets and keys.
 - **Prometheus metrics** and Go profiles on a private port.
 
 ## See it work
@@ -52,6 +53,14 @@ Both answers are billed, each with the price of the model that answered:
  fake-backup |            2 |            11 | 0.000027600000
 ```
 
+## Dashboard
+
+Spending per day, tenant and model, plus budgets and API keys. It is part of the gateway program: plain HTML and JavaScript, no build step. It exists only if `ADMIN_TOKEN` is set.
+
+![Dashboard with sample data](docs/dashboard.png)
+
+*Sample data.*
+
 ## Try it
 
 You need Docker. No AI account is needed.
@@ -62,6 +71,8 @@ docker compose exec gateway createkey -tenant demo   # shows the key once
 export BAWABA_KEY=bwb_...
 bash docs/ask.sh smart
 ```
+
+The dashboard is at http://localhost:8080/admin/, with the token `local-only-admin-token`.
 
 Any OpenAI client works too: use `http://localhost:8080/v1` as the base URL and the Bawaba key as the API key.
 
@@ -75,6 +86,7 @@ DATABASE_URL=postgres://USER:PASSWORD@localhost:5432/bawaba?sslmode=disable
 REDIS_URL=redis://localhost:6379
 MODEL_URL=http://localhost:9090/v1/chat/completions
 BACKUP_MODEL_URL=http://localhost:9091/v1/chat/completions
+ADMIN_TOKEN=at-least-16-characters
 GOOSE_DRIVER=postgres
 GOOSE_DBSTRING=${DATABASE_URL}
 GOOSE_MIGRATION_DIR=migrations
@@ -166,6 +178,7 @@ They need PostgreSQL (`DATABASE_URL`) and use a temporary schema. CI also runs t
 | [`cmd/gateway`](cmd/gateway) | The server |
 | [`cmd/fakemodel`](cmd/fakemodel), [`cmd/loadtest`](cmd/loadtest), [`cmd/createkey`](cmd/createkey) | Fake AI provider, load test, API keys |
 | [`internal/proxy`](internal/proxy) | Request handling, streaming, timeouts, switching |
+| [`internal/admin`](internal/admin) | Admin API and dashboard |
 | [`internal/budget`](internal/budget) | Reserve and settle |
 | [`internal/usage`](internal/usage) | Usage queue and batch inserts |
 | [`internal/breaker`](internal/breaker), [`internal/cache`](internal/cache), [`internal/ratelimit`](internal/ratelimit) | Circuit breaker, cache, rate limit |
